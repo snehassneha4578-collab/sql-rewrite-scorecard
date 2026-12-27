@@ -364,6 +364,7 @@ class TestRewriteRules(unittest.TestCase):
             [
                 "CREATE TABLE s (id INT NOT NULL);",
                 "CREATE TABLE m (id INT NOT NULL, x INT NOT NULL);",
+                "CREATE TABLE nullable_t (x INT);",
                 "CREATE TABLE flags (true INT);",
                 "CREATE TABLE t_bin (a TEXT COLLATE BINARY NOT NULL);",
                 "CREATE TABLE t_nc (b TEXT COLLATE NOCASE NOT NULL);",
@@ -414,6 +415,77 @@ class TestRewriteRules(unittest.TestCase):
             self.assertEqual(len(same_order_coll), 1)
             self.assertTrue(same_order_coll[0].allowed)
             self.assertEqual(same_order_coll[0].lean_theorem, "rule04_sound_not_null")
+
+            safe_in = scan_sql_text(
+                conn,
+                "SELECT m.x FROM m WHERE m.x IN (1, 2) OR m.x NOT IN (1, 2)",
+                rules="rule04",
+            )
+            self.assertEqual(len(safe_in), 1)
+            self.assertTrue(safe_in[0].allowed)
+            self.assertEqual(safe_in[0].lean_theorem, "rule04_sound_not_null")
+
+            nullable_in = scan_sql_text(
+                conn,
+                "SELECT x FROM nullable_t WHERE x IN (1, 2) OR x NOT IN (1, 2)",
+                rules="rule04",
+            )
+            self.assertEqual(len(nullable_in), 1)
+            self.assertFalse(nullable_in[0].allowed)
+            self.assertEqual(nullable_in[0].lean_theorem, "rule04_unsound_nullable")
+
+            outer_in = scan_sql_text(
+                conn,
+                "SELECT s.id FROM s LEFT JOIN m ON s.id = m.id "
+                "WHERE m.x IN (1, 2) OR m.x NOT IN (1, 2)",
+                rules="rule04",
+            )
+            self.assertEqual(len(outer_in), 1)
+            self.assertFalse(outer_in[0].allowed)
+            self.assertEqual(outer_in[0].lean_theorem, "rule04_unsound_nullable")
+            self.assertIn("outer join", outer_in[0].reason.lower())
+
+            self.assertEqual(
+                scan_sql_text(
+                    conn,
+                    "SELECT m.x FROM m WHERE m.x IN (1, 2) OR m.x NOT IN (1, 3)",
+                    rules="rule04",
+                ),
+                [],
+            )
+            self.assertEqual(
+                scan_sql_text(
+                    conn,
+                    "SELECT m.x FROM m WHERE m.x IN (1, 2) OR m.id NOT IN (1, 2)",
+                    rules="rule04",
+                ),
+                [],
+            )
+            self.assertEqual(
+                scan_sql_text(
+                    conn,
+                    "SELECT m.x FROM m WHERE m.x IN (1, NULL) OR m.x NOT IN (1, NULL)",
+                    rules="rule04",
+                ),
+                [],
+            )
+            self.assertEqual(
+                scan_sql_text(
+                    conn,
+                    "SELECT m.x FROM m WHERE m.x IN (SELECT id FROM m) "
+                    "OR m.x NOT IN (SELECT id FROM m)",
+                    rules="rule04",
+                ),
+                [],
+            )
+            self.assertEqual(
+                scan_sql_text(
+                    conn,
+                    "SELECT m.x FROM m WHERE m.x IN (1 + 2) OR m.x NOT IN (1 + 2)",
+                    rules="rule04",
+                ),
+                [],
+            )
 
             nested_r7 = scan_sql_text(
                 conn,
