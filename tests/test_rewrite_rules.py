@@ -179,6 +179,74 @@ class TestRewriteRules(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_rule04_between_complement_pairs(self) -> None:
+        conn = multi_rule_schema_conn()
+        self.addCleanup(conn.close)
+
+        # Complementary predicates on a NOT NULL column are safe.
+        sound = scan_sql_text(
+            conn,
+            "SELECT m.x FROM m WHERE "
+            "m.x BETWEEN 1 AND 10 OR m.x NOT BETWEEN 1 AND 10",
+        )
+        self.assertEqual(len(sound), 1)
+        self.assertTrue(sound[0].allowed)
+        self.assertEqual(sound[0].rule, "rule04")
+        self.assertEqual(sound[0].lean_theorem, "")
+
+        # Nullable columns must be blocked.
+        nullable = scan_sql_text(
+            conn,
+            "SELECT m.note FROM m WHERE "
+            "m.note BETWEEN 'a' AND 'z' OR "
+            "m.note NOT BETWEEN 'a' AND 'z'",
+        )
+        self.assertEqual(len(nullable), 1)
+        self.assertFalse(nullable[0].allowed)
+        self.assertEqual(nullable[0].rule, "rule04")
+
+        # NULL bounds make both predicates UNKNOWN.
+        null_bound = scan_sql_text(
+            conn,
+            "SELECT m.x FROM m WHERE "
+            "m.x BETWEEN NULL AND 10 OR "
+            "m.x NOT BETWEEN NULL AND 10",
+        )
+        self.assertEqual(len(null_bound), 1)
+        self.assertFalse(null_bound[0].allowed)
+        self.assertIn("UNKNOWN", null_bound[0].reason)
+
+        # A LEFT JOIN can null-extend the tested column.
+        outer_join = scan_sql_text(
+            conn,
+            "SELECT s.id FROM s LEFT JOIN m ON s.id = m.id WHERE "
+            "m.x BETWEEN 1 AND 10 OR m.x NOT BETWEEN 1 AND 10",
+            rules="rule04",
+        )
+        self.assertEqual(len(outer_join), 1)
+        self.assertFalse(outer_join[0].allowed)
+
+        # These are not exact complementary pairs.
+        for sql in (
+            "SELECT m.x FROM m WHERE "
+            "m.x BETWEEN 1 AND 10 OR m.x NOT BETWEEN 1 AND 9",
+            "SELECT m.x FROM m WHERE "
+            "m.x BETWEEN 1 AND 10 OR m.id NOT BETWEEN 1 AND 10",
+            "SELECT m.x FROM m WHERE "
+            "m.x BETWEEN 1 + 1 AND 10 OR "
+            "m.x NOT BETWEEN 1 + 1 AND 10",
+            # Compound predicates must not be mistaken for exact pairs.
+            "m.x BETWEEN 1 AND 10 AND m.id = 1 OR "
+            "m.x NOT BETWEEN 1 AND 10 AND m.id = 1",
+            # Unsupported or malformed bounds must not match.
+            "m.x BETWEEN 1 AND 10 OR m.x NOT BETWEEN 1 AND 10 + 2",
+            "m.x BETWEEN 1 AND 10 OR m.x NOT BETWEEN 1 AND 10 = 1",
+            "m.x BETWEEN CASE WHEN m.id = 1 THEN 2 ELSE 3 END AND 10 OR "
+            "m.x NOT BETWEEN CASE WHEN m.id = 1 THEN 2 ELSE 3 END AND 10",
+            # Leading NOT is not the same syntax as NOT BETWEEN.
+            "m.x BETWEEN 1 AND 10 OR NOT m.x BETWEEN 1 AND 10",
+        ):
+            self.assertEqual(scan_sql_text(conn, sql), [], sql)
     def test_correlated_tautologies_change_rows_after_a_left_join(self) -> None:
         conn = multi_rule_schema_conn()
         self.addCleanup(conn.close)
