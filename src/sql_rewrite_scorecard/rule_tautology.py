@@ -69,7 +69,7 @@ def _parse_rule04_in_predicate(
     tuple[str, ...],
     tuple[str, str, ColumnNullability | None],
 ] | None:
-    """Parse a simple column IN/NOT IN predicate with non-NULL literals."""
+    """Parse a simple column IN/NOT IN predicate with literal values, including NULL."""
     candidate = unwrap_parens(tokens)
     depth = 0
     in_positions: list[int] = []
@@ -119,9 +119,12 @@ def _parse_rule04_in_predicate(
     values: list[str] = []
     for item in items:
         classified = classify_operand(item, conn, node, tables, columns)
-        if classified[0] != "LIT":
+        if classified[0] == "NULL":
+            values.append("NULL")
+        elif classified[0] == "LIT":
+            values.append(classified[1])
+        else:
             return None
-        values.append(classified[1])
 
     # IN-list order and duplicate entries do not change SQL membership semantics.
     return negated, (column[0], column[1]), tuple(sorted(set(values))), column
@@ -341,6 +344,8 @@ def check_rule04_expr(
                 )
 
                 block_reasons = []
+                if "NULL" in positive[2]:
+                    block_reasons.append("the IN list contains NULL")
                 if info is None:
                     block_reasons.append(
                         "column nullability could not be verified"
@@ -357,17 +362,23 @@ def check_rule04_expr(
                     )
 
                 allowed = not block_reasons
-                theorem = (
-                    "rule04_sound_not_null"
-                    if allowed else "rule04_unsound_nullable"
-                )
-                reason = (
-                    f"Allowed: {expr_desc} is a tautology because the column "
-                    "is NOT NULL and not null-extended."
-                    if allowed
-                    else f"Blocked: {'; '.join(block_reasons)}; "
-                    f"{expr_desc} evaluates to UNKNOWN when the column is NULL."
-                )
+                theorem = ""
+                if allowed:
+                    reason = (
+                        f"Allowed: {expr_desc} is a tautology because the column "
+                        "is NOT NULL and not null-extended."
+                    )
+                elif "NULL" in positive[2]:
+                    reason = (
+                        f"Blocked: {'; '.join(block_reasons)}; a NULL in the "
+                        "IN list can make the complementary predicates evaluate "
+                        "to UNKNOWN for nonmatching values."
+                    )
+                else:
+                    reason = (
+                        f"Blocked: {'; '.join(block_reasons)}; "
+                        f"{expr_desc} evaluates to UNKNOWN when the column is NULL."
+                    )
 
                 findings.append(
                     QueryFinding(

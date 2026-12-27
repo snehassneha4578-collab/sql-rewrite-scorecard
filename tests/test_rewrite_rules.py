@@ -423,7 +423,7 @@ class TestRewriteRules(unittest.TestCase):
             )
             self.assertEqual(len(safe_in), 1)
             self.assertTrue(safe_in[0].allowed)
-            self.assertEqual(safe_in[0].lean_theorem, "rule04_sound_not_null")
+            self.assertEqual(safe_in[0].lean_theorem, "")
 
             nullable_in = scan_sql_text(
                 conn,
@@ -432,7 +432,7 @@ class TestRewriteRules(unittest.TestCase):
             )
             self.assertEqual(len(nullable_in), 1)
             self.assertFalse(nullable_in[0].allowed)
-            self.assertEqual(nullable_in[0].lean_theorem, "rule04_unsound_nullable")
+            self.assertEqual(nullable_in[0].lean_theorem, "")
 
             outer_in = scan_sql_text(
                 conn,
@@ -442,7 +442,7 @@ class TestRewriteRules(unittest.TestCase):
             )
             self.assertEqual(len(outer_in), 1)
             self.assertFalse(outer_in[0].allowed)
-            self.assertEqual(outer_in[0].lean_theorem, "rule04_unsound_nullable")
+            self.assertEqual(outer_in[0].lean_theorem, "")
             self.assertIn("outer join", outer_in[0].reason.lower())
 
             self.assertEqual(
@@ -461,14 +461,15 @@ class TestRewriteRules(unittest.TestCase):
                 ),
                 [],
             )
-            self.assertEqual(
-                scan_sql_text(
-                    conn,
-                    "SELECT m.x FROM m WHERE m.x IN (1, NULL) OR m.x NOT IN (1, NULL)",
-                    rules="rule04",
-                ),
-                [],
+            null_in = scan_sql_text(
+                conn,
+                "SELECT m.x FROM m WHERE m.x IN (1, NULL) OR m.x NOT IN (1, NULL)",
+                rules="rule04",
             )
+            self.assertEqual(len(null_in), 1)
+            self.assertFalse(null_in[0].allowed)
+            self.assertEqual(null_in[0].lean_theorem, "")
+            self.assertIn("NULL", null_in[0].reason.upper())
             self.assertEqual(
                 scan_sql_text(
                     conn,
