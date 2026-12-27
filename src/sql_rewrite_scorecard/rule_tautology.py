@@ -54,6 +54,45 @@ def _rule04_swapped_collation_reason(
     return None
 
 
+def _parse_rule04_between(
+    tokens: list[Token],
+) -> tuple[list[Token], list[Token], list[Token], bool] | None:
+    """Parse a simple column [NOT] BETWEEN lower AND upper predicate."""
+    candidate = unwrap_parens(tokens)
+    depth = 0
+    between_idx: int | None = None
+    and_idx: int | None = None
+
+    for idx, token in enumerate(candidate):
+        if token == ("PUNCT", "("):
+            depth += 1
+        elif token == ("PUNCT", ")"):
+            depth -= 1
+        elif depth == 0:
+            if is_word(candidate, idx, "BETWEEN"):
+                if between_idx is not None:
+                    return None
+                between_idx = idx
+            elif between_idx is not None and is_word(candidate, idx, "AND"):
+                and_idx = idx
+                break
+
+    if between_idx is None or and_idx is None:
+        return None
+
+    negated = is_word(candidate, between_idx - 1, "NOT")
+    lhs_end = between_idx - 1 if negated else between_idx
+
+    lhs = candidate[:lhs_end]
+    lower = candidate[between_idx + 1:and_idx]
+    upper = candidate[and_idx + 1:]
+
+    if not lhs or not lower or not upper:
+        return None
+
+    return lhs, lower, upper, negated
+
+
 def check_rule04_expr(
     conn: sqlite3.Connection,
     expr_tokens: list[Token],
@@ -73,6 +112,106 @@ def check_rule04_expr(
     findings: list[QueryFinding] = []
     or_parts = split_top_level_bool(unwrapped, "OR")
     if len(or_parts) >= 2:
+        # Match exact complementary BETWEEN / NOT BETWEEN predicates.
+        # Bounds must be supported literals or NULL; tested columns must resolve.
+        _BetweenEntry = tuple[
+            list[Token],
+            list[Token],
+            list[Token],
+            ColumnNullability,
+            tuple[str, str, ColumnNullability | None],
+            tuple[str, str, ColumnNullability | None],
+        ]
+        between_buckets: dict[tuple[str, ...], tuple[list[_BetweenEntry], list[_BetweenEntry]]] = {}
+
+        for part in or_parts:
+            parsed = _parse_rule04_between(part)
+            if parsed is None:
+                continue
+
+            lhs, lower, upper, negated = parsed
+            tested_cls = classify_operand(lhs, conn, node, tables, columns)
+            lower_cls = classify_operand(lower, conn, node, tables, columns)
+            upper_cls = classify_operand(upper, conn, node, tables, columns)
+
+            if tested_cls[0] != "COL" or tested_cls[2] is None:
+                continue
+            if tested_cls[2].resolved_key is None:
+                continue
+            if lower_cls[0] not in ("LIT", "NULL") or upper_cls[0] not in ("LIT", "NULL"):
+                continue
+
+            pair_key = (
+                tested_cls[1],
+                lower_cls[0], lower_cls[1],
+                upper_cls[0], upper_cls[1],
+            )
+            if pair_key not in between_buckets:
+                between_buckets[pair_key] = ([], [])
+
+            entry: _BetweenEntry = (
+                lhs, lower, upper, tested_cls[2], lower_cls, upper_cls
+            )
+            positive, negative = between_buckets[pair_key]
+            (negative if negated else positive).append(entry)
+
+        for positive, negative in between_buckets.values():
+            if not positive or not negative:
+                continue
+
+            lhs, lower, upper, info, lower_cls, upper_cls = positive[0]
+            label = info.label
+            lower_text = format_tokens(unwrap_parens(lower))
+            upper_text = format_tokens(unwrap_parens(upper))
+            expr_desc = (
+                f"{label} BETWEEN {lower_text} AND {upper_text} OR "
+                f"{label} NOT BETWEEN {lower_text} AND {upper_text}"
+            )
+
+            block_reasons: list[str] = []
+            if lower_cls[0] == "NULL" or upper_cls[0] == "NULL":
+                block_reasons.append(
+                    "NULL bound makes BETWEEN and NOT BETWEEN evaluate to UNKNOWN"
+                )
+
+            if info.error is not None:
+                block_reasons.append(info.error.removeprefix("Blocked: ").rstrip("."))
+            elif not info.is_not_null:
+                block_reasons.append(f"{label} is nullable")
+            elif info.is_null_extended:
+                block_reasons.append(
+                    f"{label} can be null-extended by an outer join"
+                )
+
+            if block_reasons:
+                allowed = False
+                reason = (
+                    f"Blocked: {'; '.join(block_reasons)}; "
+                    f"{expr_desc} can evaluate to UNKNOWN instead of TRUE."
+                )
+            else:
+                allowed = True
+                reason = (
+                    f"Allowed: {label} is NOT NULL and not null-extended by an "
+                    "outer join, and both BETWEEN bounds match exactly; "
+                    "the complementary predicates form a tautology."
+                )
+
+            findings.append(
+                QueryFinding(
+                    source=source,
+                    statement_index=stmt_index,
+                    line=line,
+                    outer_column=label,
+                    inner_column=f"{lower_text} AND {upper_text}",
+                    allowed=allowed,
+                    reason=reason,
+                    query=stmt_sql,
+                    rule="rule04",
+                    lean_theorem="",
+                )
+            )
+
         _ClassifiedComp = tuple[
             list[Token],
             str,
